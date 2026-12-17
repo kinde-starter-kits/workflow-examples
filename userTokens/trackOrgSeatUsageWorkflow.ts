@@ -47,12 +47,18 @@ import {
  *
  * 1. Usage is only reported when someone in the org generates tokens. If nobody
  *    in an org signs in during a billing cycle, no usage is reported for it in
- *    that cycle.
- * 2. The org's members are listed on every token generation. That costs one or
- *    more API calls per sign-in (more for orgs with over 100 members, because the
- *    list is paginated), which counts toward your Management API rate limits.
+ *    that cycle. Sign-ins to SAML applications don't fire this trigger, so they
+ *    don't count as a run either.
+ * 2. Every token generation, including token refreshes, lists the org's members
+ *    and writes a new meter usage record. That costs several API calls per sign-in
+ *    (more for orgs with over 100 members, because the list is paginated), which
+ *    count toward your Management API rate limits.
  * 3. Every member is counted as a seat, including the org creator and members
  *    who have never signed in.
+ * 4. Each trigger can only have one workflow. This workflow uses the token
+ *    generation trigger, as do other examples in this folder (e.g.
+ *    addBillingDetailsToTokensB2C.ts and customClaimsAccessTokenWorkflow.ts).
+ *    To use more than one of them, merge their code into a single workflow.
  *
  * For billing you depend on, run the same count from a scheduled job outside of
  * Kinde workflows (e.g. a daily cron that calls the same two APIs for every org).
@@ -107,6 +113,20 @@ const BILLING_FEATURE_CODE = "user"; // Must match your metered feature key
 const PAGE_SIZE = "100";
 
 /**
+ * Returns the error codes from a Kinde API error body (e.g. "FORBIDDEN"), so a
+ * setup mistake like a missing M2M scope shows up in the workflow logs.
+ * Kinde returns `errors` as either an array or a single object.
+ */
+function describeApiError(data: unknown): string {
+    const errors = (data as { errors?: unknown } | undefined)?.errors;
+    const list = Array.isArray(errors) ? errors : errors ? [errors] : [];
+    const codes = list
+        .map((err) => (err as { code?: string })?.code)
+        .filter(Boolean);
+    return codes.length ? ` (${codes.join(", ")})` : "";
+}
+
+/**
  * Token generation handler that reports an organization's current member count
  * as absolute metered usage for the 'user' feature.
  */
@@ -139,7 +159,7 @@ export default async function trackOrgSeatUsage(event: onUserTokenGeneratedEvent
     const organization = orgData as Organization | undefined;
 
     if (!organization?.code) {
-        throw new Error(`Could not fetch organization ${orgCode}`);
+        throw new Error(`Could not fetch organization ${orgCode}${describeApiError(orgData)}`);
     }
 
     const agreement = organization.billing?.agreements?.find(
@@ -166,7 +186,7 @@ export default async function trackOrgSeatUsage(event: onUserTokenGeneratedEvent
         const page = data as OrganizationUsersResponse | undefined;
 
         if (!Array.isArray(page?.organization_users)) {
-            throw new Error(`Could not list users for organization ${orgCode}`);
+            throw new Error(`Could not list users for organization ${orgCode}${describeApiError(data)}`);
         }
 
         seats += page.organization_users.length;
@@ -191,7 +211,7 @@ export default async function trackOrgSeatUsage(event: onUserTokenGeneratedEvent
     const usage = usageData as MeterUsageResponse | undefined;
 
     if (!usage?.id) {
-        throw new Error(`Seat usage was not recorded for organization ${orgCode}`);
+        throw new Error(`Seat usage was not recorded for organization ${orgCode}${describeApiError(usageData)}`);
     }
 
     console.info("Seat usage updated", { orgCode, seats });
